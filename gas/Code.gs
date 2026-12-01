@@ -15,8 +15,25 @@ const SHOP = 'Hair Ciel（ヘアシエル）';
 
 /* ---------- 入口 ---------- */
 
-function doGet() {
+/**
+ * GET：ログイン前に取得してよい公開情報（メニュー・担当者・空き枠）だけを返す。
+ * 個人情報は含めない。予約画面はLINEのログイン処理と同時にこれを取りに行き、表示までの時間を短くする。
+ */
+function doGet(e) {
+  if (e && e.parameter && e.parameter.action === 'public') {
+    try {
+      return json_(Object.assign({ ok: true }, publicData_()));
+    } catch (err) {
+      console.error(err);
+      return json_({ ok: false, error: 'server_error' });
+    }
+  }
   return json_({ ok: true, service: 'hair-ciel' });
+}
+
+function publicData_() {
+  const master = cached_('master', MASTER_TTL, () => ({ menus: readRows_('menus'), staff: readRows_('staff') }));
+  return { menus: master.menus, staff: master.staff, freeSlots: cached_('free_slots', SLOTS_TTL, freeSlots_) };
 }
 
 function doPost(e) {
@@ -54,7 +71,7 @@ const MAX_ACTIVE_RESERVATIONS = 2;
 
 /** リクエストの形式を確認する（想定外の値はすべて拒否） */
 function validate_(req) {
-  const ACTIONS = ['init', 'slots', 'reserve', 'notify', 'counseling'];
+  const ACTIONS = ['init', 'me', 'slots', 'reserve', 'notify', 'counseling'];
   const bad = () => { throw new Error('invalid_request'); };
   if (ACTIONS.indexOf(req.action) < 0) throw new Error('unknown_action');
   const id = /^[A-Z]\d{2}$/;
@@ -93,6 +110,8 @@ function handleApi_(req) {
         _ms: { token: t1 - t0, master: t2 - t1, customer: t3 - t2, slots: t4 - t3 }, // 処理時間の内訳（計測用）
       };
     }
+    case 'me': // 初めてのお客様かどうかだけを返す（画面表示のあとに裏で呼ぶ）
+      return { ok: true, isFirst: !findRow_('customers', 'user_id', user.userId) };
     case 'slots':
       return { ok: true, days: availableStarts_(req.menuId, req.staffId) };
     case 'reserve':
@@ -235,18 +254,25 @@ function availableStarts_(menuId, staffId) {
 
 /** 予約を確定する（同時予約はLockServiceで防ぐ） */
 function reserve_(user, req) {
+  const T = [['start', Date.now()]];
+  const mark = name => T.push([name, Date.now()]);
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) throw new Error('busy');
+  mark('lock');
   try {
-    const menu = findRow_('menus', 'menu_id', req.menuId);
-    const staff = findRow_('staff', 'staff_id', req.staffId);
+    // メニュー・担当者は記憶済みのものを使う（シートを読み直さない）
+    const master = cached_('master', MASTER_TTL, () => ({ menus: readRows_('menus'), staff: readRows_('staff') }));
+    const menu = master.menus.find(m => m.menu_id === req.menuId);
+    const staff = master.staff.find(m => m.staff_id === req.staffId);
     if (!menu || !staff) throw new Error('not_found');
     // 担当者が対応していないメニューは予約できない
     if (staff.menu_ids.split(',').indexOf(menu.menu_id) < 0) throw new Error('invalid_request');
+    mark('master');
     // 1人あたりの予約件数を制限する
     const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
     const active = readRows_('reservations').filter(r => r.user_id === user.userId && r.status === '予約済' && r.date >= today);
     if (active.length >= MAX_ACTIVE_RESERVATIONS) throw new Error('too_many_reservations');
+    mark('limit');
     const need = Math.ceil(Number(menu.duration_min) / SLOT_MIN);
 
     const sh = sheet_('slots');
@@ -265,11 +291,17 @@ function reserve_(user, req) {
     const run = rows.slice(i, i + need);
     const ok = i >= 0 && run.length === need && run.every(x => !x.rid) &&
       run.every((x, k) => k === 0 || diffMin_(run[k - 1].start, x.start) === SLOT_MIN);
+    mark('slots_read');
     if (!ok) return { ok: false, error: 'slot_taken' };
 
     const rid = 'R' + Utilities.formatDate(new Date(), TZ, 'yyMMddHHmmss') + Math.floor(Math.random() * 10);
-    run.forEach(x => sh.getRange(x.r, c('reservation_id') + 1).setValue(rid));
+    // 枠の行が連続していれば1回でまとめて書き込む（1マスずつ書くより速い）
+    const col = c('reservation_id') + 1;
+    const contiguous = run.every((x, k) => k === 0 || x.r === run[k - 1].r + 1);
+    if (contiguous) sh.getRange(run[0].r, col, run.length, 1).setValues(run.map(() => [rid]));
+    else run.forEach(x => sh.getRange(x.r, col).setValue(rid));
     CacheService.getScriptCache().remove('free_slots'); // 記憶していた空き枠を消す
+    mark('slots_write');
 
     const end = addMin_(req.start, need * SLOT_MIN);
     appendRow_('reservations', {
@@ -284,6 +316,8 @@ function reserve_(user, req) {
       end: end,
       status: '予約済',
     });
+    SpreadsheetApp.flush(); // 書き込みを確定させてからロックを外す
+    mark('append');
     lock.releaseLock(); // 書き込みが終わったらすぐにロックを外し、通知の送信中に他の予約を待たせない
     const reservation = { id: rid, date: req.date, start: req.start, end, menu: menu.name, staff: staff.name };
     // ミニアプリからトークに送れない環境では、同じ呼び出しの中でプッシュ通知を送る（通信を1回減らす）
@@ -295,9 +329,14 @@ function reserve_(user, req) {
       } catch (err) {
         console.error('push failed', err); // 通知に失敗しても予約自体は成立しているので、エラーにはしない
       }
-      console.log('reserve notify', JSON.stringify({ rid, reason: limit_(req.reason, 80), notified }));
+      mark('push');
     }
-    return { ok: true, reservation, notified };
+    const ms = {};
+    for (let k = 1; k < T.length; k++) ms[T[k][0]] = T[k][1] - T[k - 1][1];
+    // 処理時間の内訳を記録する（「プロジェクトの設定」→「スクリプト プロパティ」の LAST_RESERVE_MS で確認できる）
+    PropertiesService.getScriptProperties().setProperty('LAST_RESERVE_MS',
+      JSON.stringify(Object.assign({ at: nowStr_(), notify: req.notify === true, reason: limit_(req.reason, 40), slots: need }, ms)));
+    return { ok: true, reservation, notified, _ms: ms };
   } finally {
     lock.releaseLock();
   }
