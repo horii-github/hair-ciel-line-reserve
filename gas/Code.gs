@@ -82,11 +82,11 @@ function handleApi_(req) {
   validate_(req);
   switch (req.action) {
     case 'init': {
-      const master = cached_('master', 300, () => ({ menus: readRows_('menus'), staff: readRows_('staff') }));
+      const master = cached_('master', MASTER_TTL, () => ({ menus: readRows_('menus'), staff: readRows_('staff') }));
       const t2 = Date.now();
       const isFirst = !findRow_('customers', 'user_id', user.userId);
       const t3 = Date.now();
-      const freeSlots = cached_('free_slots', 300, freeSlots_); // 空き枠も一緒に返し、日時画面に進むときの通信をなくす
+      const freeSlots = cached_('free_slots', SLOTS_TTL, freeSlots_); // 空き枠も一緒に返し、日時画面に進むときの通信をなくす
       const t4 = Date.now();
       return {
         ok: true, menus: master.menus, staff: master.staff, isFirst, freeSlots,
@@ -158,8 +158,8 @@ function sha256Hex_(s) {
 
 /**
  * 読み込みに時間がかかるデータを、スクリプトのキャッシュに短時間だけ記憶する。
- *   master（メニュー・担当者）：5分。シートを編集してから最大5分で反映される
- *   free_slots（空き枠）：5分。予約が入ったときはすぐに消す。シートを手で編集したときは最大5分で反映される。予約の確定時はシートを直接確認するので、
+ *   master（メニュー・担当者）：10分（5分ごとに warmCache で更新）。シートの編集は最大5分で反映される
+ *   free_slots（空き枠）：6分（5分ごとに warmCache で更新）。予約・キャンセルのときはすぐに消す。予約の確定時はシートを直接確認するので、
  *   記憶した空き枠が古くてもダブルブッキングにはならない
  */
 function cached_(key, ttl, fn) {
@@ -170,6 +170,27 @@ function cached_(key, ttl, fn) {
   const s = JSON.stringify(v);
   if (s.length < 90000) cache.put(key, s, ttl); // キャッシュ1件の上限（100KB）を超えるときは記憶しない
   return v;
+}
+
+const MASTER_TTL = 600; // 秒
+const SLOTS_TTL = 360;  // 秒
+
+/**
+ * 5分ごとの時間主導型トリガーで実行し、キャッシュを常に新しい状態に保つ。
+ * キャッシュが切れた状態で予約画面を開くと、シートの読み込みに約2〜3秒余分にかかるため。
+ */
+function warmCache() {
+  const cache = CacheService.getScriptCache();
+  cache.put('master', JSON.stringify({ menus: readRows_('menus'), staff: readRows_('staff') }), MASTER_TTL);
+  const slots = JSON.stringify(freeSlots_());
+  if (slots.length < 90000) cache.put('free_slots', slots, SLOTS_TTL);
+}
+
+/** warmCache を5分ごとに動かすトリガーを作る（最初に1回だけ手動で実行。重複しないように作り直す） */
+function setupWarmTrigger() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'warmCache').forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('warmCache').timeBased().everyMinutes(5).create();
+  warmCache();
 }
 
 /** 空き枠（未来の、予約が入っていない30分枠）を担当者・日付ごとにまとめて返す */
