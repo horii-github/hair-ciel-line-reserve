@@ -5,7 +5,7 @@
   const env = new URLSearchParams(location.search).get('env');
   const LIFF_ID = CFG.liffIds[env] || CFG.liffIds.prod;
 
-  const state = { menus: [], staff: [], isFirst: false, menu: null, staffMember: null, days: [], date: '', start: '', reservation: null };
+  const state = { menus: [], staff: [], freeSlots: {}, isFirst: false, menu: null, staffMember: null, days: [], date: '', start: '', reservation: null };
   const $ = (sel) => document.querySelector(sel);
 
   const ERROR_TEXT = {
@@ -99,13 +99,44 @@
     try { return await res.json(); } catch (e) { return { ok: false, error: 'server_error' }; }
   }
 
-  async function withBusy(button, fn) {
+  /** 通信中はボタンを押せなくし、ボタンの文字を「〜しています…」に変えて読み上げでも伝える */
+  async function withBusy(button, fn, busyLabel) {
+    const label = button.textContent;
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
+    if (busyLabel) { button.textContent = busyLabel; announce(busyLabel); }
     try { return await fn(); } finally {
       button.disabled = false;
       button.removeAttribute('aria-busy');
+      button.textContent = label;
     }
+  }
+
+  /**
+   * 空き枠（30分単位）から、選んだメニューの長さ分つづけて空いている開始時刻を日付ごとに求める。
+   * 予約を確定するときにサーバー側でもう一度スプレッドシートと照合するので、ここでの計算は表示用。
+   */
+  function computeDays(staffId, durationMin) {
+    const SLOT = 30;
+    const need = Math.ceil(Number(durationMin) / SLOT);
+    const toMin = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+    const byDate = state.freeSlots[staffId] || {};
+    return Object.keys(byDate).sort().map((date) => {
+      const free = new Set(byDate[date].map(toMin));
+      const starts = byDate[date].filter((t) => {
+        const s0 = toMin(t);
+        for (let k = 1; k < need; k++) if (!free.has(s0 + k * SLOT)) return false;
+        return true;
+      });
+      return { date, starts };
+    }).filter((d) => d.starts.length > 0);
+  }
+
+  /** 空き枠を最新にする（予約の直前に枠が埋まったときに使う） */
+  async function refreshSlots() {
+    const r = await api('init');
+    if (r.ok) state.freeSlots = r.freeSlots || {};
+    return r.ok;
   }
 
   /* ---------- 各ステップ ---------- */
@@ -158,16 +189,14 @@
     show('staff');
   });
 
-  $('#form-staff').addEventListener('submit', async (e) => {
+  $('#form-staff').addEventListener('submit', (e) => {
     e.preventDefault();
     const id = selected(e.target, 'staff');
     if (!id) { setError('#staff-error', '担当者を1人選んでください。'); return; }
     setError('#staff-error');
     state.staffMember = state.staff.find((s) => s.staff_id === id);
-    const btn = e.target.querySelector('button[type="submit"]');
-    const r = await withBusy(btn, () => api('slots', { menuId: state.menu.menu_id, staffId: id }));
-    if (!r.ok) { setError('#staff-error', errorText(r.error)); return; }
-    state.days = r.days;
+    // 空き枠は画面を開いたときに受け取っているので、ここでは通信しない
+    state.days = computeDays(id, state.menu.duration_min);
     renderTimes();
     show('time');
   });
@@ -195,28 +224,50 @@
 
   document.querySelectorAll('[data-back]').forEach((b) => b.addEventListener('click', () => show(b.dataset.back)));
 
+  /** トークにお客様のメッセージとして送れる環境か。送れない理由は記録用に返す */
+  function sendCapability() {
+    if (!liff.isInClient()) return { ok: false, reason: 'not_in_client' };
+    if (liff.isApiAvailable && !liff.isApiAvailable('sendMessages')) return { ok: false, reason: 'api_unavailable' };
+    return { ok: true, reason: '' };
+  }
+
   $('#reserve-btn').addEventListener('click', async (e) => {
-    const r = await withBusy(e.currentTarget, () => api('reserve', {
+    const btn = e.currentTarget; // await のあとは e.currentTarget が null になるので先に控えておく
+    const cap = sendCapability();
+    // 送れない環境なら、予約の保存と同じ呼び出しでプッシュ通知も頼む（通信を1回減らす）
+    const r = await withBusy(btn, () => api('reserve', {
       menuId: state.menu.menu_id, staffId: state.staffMember.staff_id, date: state.date, start: state.start,
-    }));
-    if (!r.ok) { setError('#confirm-error', errorText(r.error)); $('#confirm-error').focus?.(); return; }
+      notify: !cap.ok, reason: cap.reason,
+    }), '予約しています…');
+    if (!r.ok) {
+      if (r.error === 'slot_taken') {
+        // 枠が埋まっていたら空き枠を取り直して日時の画面に戻す
+        await withBusy(btn, refreshSlots, '空き状況を確認しています…');
+        state.days = computeDays(state.staffMember.staff_id, state.menu.duration_min);
+        renderTimes();
+        show('time');
+        setError('#time-error', errorText('slot_taken'));
+        return;
+      }
+      setError('#confirm-error', errorText(r.error)); $('#confirm-error').focus?.(); return;
+    }
     state.reservation = r.reservation;
-    await sendConfirmation(r.reservation);
+    if (cap.ok) await sendConfirmation(r.reservation);
     if (state.isFirst) show('counseling'); else finish();
   });
 
   /**
-   * 予約確定の通知：まずトークにお客様のメッセージとして送り（ボットは無料の応答メッセージで詳細を返す）、
-   * 送れない環境のときだけGASにプッシュ通知を頼む（無料メッセージ1通を消費）。
+   * 予約確定の通知：トークにお客様のメッセージとして送る（ボットは無料の応答メッセージで詳細を返す）。
+   * 送信に失敗したときだけGASにプッシュ通知を頼む（無料メッセージ1通を消費）。
    */
   async function sendConfirmation(rv) {
     try {
-      if (liff.isInClient() && liff.isApiAvailable && liff.isApiAvailable('sendMessages') !== false) {
-        await liff.sendMessages([{ type: 'text', text: `予約番号：${rv.id}\nこの内容で予約しました。` }]);
-        return;
-      }
-    } catch (e) { /* 送れなかったときはプッシュに切り替える */ }
-    await api('notify', { reservationId: rv.id });
+      await liff.sendMessages([{ type: 'text', text: `予約番号：${rv.id}\nこの内容で予約しました。` }]);
+      return;
+    } catch (e) {
+      const reason = `send_error:${(e && (e.code || e.message)) || 'unknown'}`.slice(0, 80);
+      await api('notify', { reservationId: rv.id, reason });
+    }
   }
 
   function finish() {
@@ -256,7 +307,7 @@
       scalp_note: el('scalp_note').value.trim(),
     };
     const btn = f.querySelector('button[type="submit"]');
-    const r = await withBusy(btn, () => api('counseling', { answers }));
+    const r = await withBusy(btn, () => api('counseling', { answers }), '送信しています…');
     if (!r.ok) { setError('#c-consent-error', errorText(r.error)); return; }
     state.isFirst = false;
     finish();
@@ -276,6 +327,7 @@
       state.menus = r.menus;
       state.staff = r.staff;
       state.isFirst = r.isFirst;
+      state.freeSlots = r.freeSlots || {};
       renderMenus();
       show('menu');
     } catch (e) {
