@@ -332,6 +332,49 @@ function handleEvent_(ev) {
   }
 }
 
+/* ---------- キャンセル時の予約枠の解放 ---------- */
+
+/**
+ * シートを手で編集したときに自動で動く（シンプルトリガー）。
+ * reservations シートの status を「キャンセル」にしたら、その予約で埋めていた枠を空ける。
+ */
+function onEdit(e) {
+  try {
+    const sh = e.range.getSheet();
+    if (sh.getName() !== 'reservations') return;
+    const h = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
+    const statusCol = h.indexOf('status') + 1;
+    const ridCol = h.indexOf('reservation_id') + 1;
+    const r0 = e.range.getRow(), r1 = e.range.getLastRow();
+    const c0 = e.range.getColumn(), c1 = e.range.getLastColumn();
+    if (statusCol < c0 || statusCol > c1) return;
+    for (let r = Math.max(r0, 2); r <= r1; r++) {
+      if (str_(sh.getRange(r, statusCol).getValue()) === 'キャンセル') {
+        releaseSlots_(str_(sh.getRange(r, ridCol).getValue()));
+      }
+    }
+  } catch (err) {
+    console.error('onEdit', err);
+  }
+}
+
+/** 指定した予約番号で埋まっている枠を空ける。空けた枠の数を返す */
+function releaseSlots_(rid) {
+  if (!/^R\d{13}$/.test(rid)) return 0;
+  const sh = sheet_('slots');
+  const values = sh.getDataRange().getValues();
+  const c = values[0].map(String).indexOf('reservation_id');
+  let n = 0;
+  for (let r = 1; r < values.length; r++) {
+    if (str_(values[r][c]) === rid) {
+      sh.getRange(r + 1, c + 1).setValue('');
+      n++;
+    }
+  }
+  if (n) CacheService.getScriptCache().remove('free_slots');
+  return n;
+}
+
 /* ---------- 毎日の自動処理（時間主導型トリガーで1日1回） ---------- */
 
 function dailyJobs() {
@@ -340,6 +383,8 @@ function dailyJobs() {
   const reservations = readRows_('reservations');
 
   reservations.forEach(r => {
+    // 0) キャンセルされた予約の枠が残っていたら空ける（onEdit が動かなかった場合の保険）
+    if (r.status === 'キャンセル') { releaseSlots_(r.reservation_id); return; }
     // 1) 前日リマインド
     if (r.status === '予約済' && r.date === tomorrow && !r.reminder_sent_at) {
       push_(r.user_id, [{ type: 'text', text: reservationText_(r, '⏰ 明日のご予約のお知らせ') }]);
