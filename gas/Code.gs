@@ -1,0 +1,497 @@
+/**
+ * Hair Ciel LINE予約 — GAS（スプレッドシートにバインド）
+ *
+ * スクリプトプロパティ（「プロジェクトの設定」→「スクリプト プロパティ」）
+ *   CHANNEL_ACCESS_TOKEN : Messaging API チャネルの長期チャネルアクセストークン
+ *   MINIAPP_CHANNEL_IDS  : ミニアプリの内部チャネルID（カンマ区切り。開発用・審査用・本番用）
+ *   MINIAPP_URL          : 予約画面のURL（https://miniapp.line.me/<LIFF ID>）
+ *
+ * 予約枠は「slots」シートで管理する（1行＝1枠＝30分。reservation_id が空なら空き枠）。
+ */
+
+const SLOT_MIN = 30;
+const TZ = 'Asia/Tokyo';
+const SHOP = 'Hair Ciel（ヘアシエル）';
+
+/* ---------- 入口 ---------- */
+
+function doGet() {
+  return json_({ ok: true, service: 'hair-ciel' });
+}
+
+function doPost(e) {
+  let body;
+  try {
+    body = JSON.parse(e.postData.contents);
+  } catch (err) {
+    return json_({ ok: false, error: 'invalid_json' });
+  }
+  // LINEプラットフォームからのWebhook
+  if (Array.isArray(body.events)) {
+    // GASでは署名ヘッダー（x-line-signature）を読めないため、宛先のボットIDが一致するものだけ処理する。
+    // 偽のイベントが届いても、応答トークンが本物でなければ返信は失敗し、予約データも変更されない。
+    const botId = PropertiesService.getScriptProperties().getProperty('BOT_USER_ID');
+    if (botId && body.destination !== botId) return json_({ ok: true });
+    body.events.slice(0, 20).forEach(handleEvent_);
+    return json_({ ok: true });
+  }
+  // ミニアプリからのAPI呼び出し
+  try {
+    return json_(handleApi_(body));
+  } catch (err) {
+    console.error(err);
+    // 内部のエラー内容は返さず、決めておいたエラーコードだけを返す
+    const code = String(err.message || '');
+    return json_({ ok: false, error: PUBLIC_ERRORS.indexOf(code) >= 0 ? code : 'server_error' });
+  }
+}
+
+/** 画面に返してよいエラーコード */
+const PUBLIC_ERRORS = ['no_id_token', 'invalid_id_token', 'invalid_request', 'unknown_action', 'not_found', 'too_many_reservations', 'busy'];
+
+/** 1人が同時に持てる「予約済」の件数の上限（予約枠を埋めるいたずらを防ぐ） */
+const MAX_ACTIVE_RESERVATIONS = 2;
+
+/** リクエストの形式を確認する（想定外の値はすべて拒否） */
+function validate_(req) {
+  const ACTIONS = ['init', 'slots', 'reserve', 'notify', 'counseling'];
+  const bad = () => { throw new Error('invalid_request'); };
+  if (ACTIONS.indexOf(req.action) < 0) throw new Error('unknown_action');
+  const id = /^[A-Z]\d{2}$/;
+  if (req.action === 'slots' || req.action === 'reserve') {
+    if (!id.test(req.menuId || '') || !id.test(req.staffId || '')) bad();
+  }
+  if (req.action === 'reserve') {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(req.date || '') || !/^\d{2}:\d{2}$/.test(req.start || '')) bad();
+  }
+  if (req.action === 'notify' && !/^R\d{13}$/.test(req.reservationId || '')) bad();
+  if (req.action === 'counseling') {
+    const a = req.answers;
+    if (!a || typeof a !== 'object' || (a.concerns && !Array.isArray(a.concerns))) bad();
+  }
+}
+
+/* ---------- ミニアプリAPI ---------- */
+
+function handleApi_(req) {
+  const user = verifyIdToken_(req.idToken); // { userId, name }
+  validate_(req);
+  switch (req.action) {
+    case 'init':
+      return {
+        ok: true,
+        menus: readRows_('menus'),
+        staff: readRows_('staff'),
+        isFirst: !findRow_('customers', 'user_id', user.userId),
+      };
+    case 'slots':
+      return { ok: true, days: availableStarts_(req.menuId, req.staffId) };
+    case 'reserve':
+      return reserve_(user, req);
+    case 'notify':
+      return notifyReserved_(user, req.reservationId);
+    case 'counseling':
+      return saveCounseling_(user, req.answers || {});
+    default:
+      throw new Error('unknown_action');
+  }
+}
+
+/** ミニアプリのIDトークンをLINEの検証エンドポイントで確認し、ユーザーIDを取り出す */
+function verifyIdToken_(idToken) {
+  if (!idToken) throw new Error('no_id_token');
+  const ids = prop_('MINIAPP_CHANNEL_IDS').split(',').map(s => s.trim()).filter(String);
+  for (const clientId of ids) {
+    const res = UrlFetchApp.fetch('https://api.line.me/oauth2/v2.1/verify', {
+      method: 'post',
+      payload: { id_token: idToken, client_id: clientId },
+      muteHttpExceptions: true,
+    });
+    if (res.getResponseCode() === 200) {
+      const p = JSON.parse(res.getContentText());
+      return { userId: p.sub, name: p.name || '' };
+    }
+  }
+  throw new Error('invalid_id_token');
+}
+
+/** 指定メニュー・担当者で予約できる開始時刻を日付ごとに返す */
+function availableStarts_(menuId, staffId) {
+  const menu = findRow_('menus', 'menu_id', menuId);
+  if (!menu) throw new Error('menu_not_found');
+  const need = Math.ceil(Number(menu.duration_min) / SLOT_MIN);
+  const now = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm');
+
+  const byDate = {};
+  readRows_('slots')
+    .filter(s => s.staff_id === staffId)
+    .forEach(s => (byDate[s.date] = byDate[s.date] || []).push(s));
+
+  const days = [];
+  Object.keys(byDate).sort().forEach(date => {
+    const list = byDate[date].sort((a, b) => a.start.localeCompare(b.start));
+    const starts = [];
+    for (let i = 0; i + need <= list.length; i++) {
+      const run = list.slice(i, i + need);
+      const free = run.every(s => !s.reservation_id);
+      const continuous = run.every((s, k) => k === 0 || diffMin_(run[k - 1].start, s.start) === SLOT_MIN);
+      if (free && continuous && `${date} ${run[0].start}` > now) starts.push(run[0].start);
+    }
+    if (starts.length) days.push({ date, starts });
+  });
+  return days;
+}
+
+/** 予約を確定する（同時予約はLockServiceで防ぐ） */
+function reserve_(user, req) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('busy');
+  try {
+    const menu = findRow_('menus', 'menu_id', req.menuId);
+    const staff = findRow_('staff', 'staff_id', req.staffId);
+    if (!menu || !staff) throw new Error('not_found');
+    // 担当者が対応していないメニューは予約できない
+    if (staff.menu_ids.split(',').indexOf(menu.menu_id) < 0) throw new Error('invalid_request');
+    // 1人あたりの予約件数を制限する
+    const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+    const active = readRows_('reservations').filter(r => r.user_id === user.userId && r.status === '予約済' && r.date >= today);
+    if (active.length >= MAX_ACTIVE_RESERVATIONS) throw new Error('too_many_reservations');
+    const need = Math.ceil(Number(menu.duration_min) / SLOT_MIN);
+
+    const sh = sheet_('slots');
+    const values = sh.getDataRange().getValues();
+    const h = values[0];
+    const c = name => h.indexOf(name);
+    const rows = [];
+    for (let r = 1; r < values.length; r++) {
+      const v = values[r];
+      if (str_(v[c('date')]) === req.date && str_(v[c('staff_id')]) === req.staffId) {
+        rows.push({ r: r + 1, start: str_(v[c('start')]), rid: str_(v[c('reservation_id')]) });
+      }
+    }
+    rows.sort((a, b) => a.start.localeCompare(b.start));
+    const i = rows.findIndex(x => x.start === req.start);
+    const run = rows.slice(i, i + need);
+    const ok = i >= 0 && run.length === need && run.every(x => !x.rid) &&
+      run.every((x, k) => k === 0 || diffMin_(run[k - 1].start, x.start) === SLOT_MIN);
+    if (!ok) return { ok: false, error: 'slot_taken' };
+
+    const rid = 'R' + Utilities.formatDate(new Date(), TZ, 'yyMMddHHmmss') + Math.floor(Math.random() * 10);
+    run.forEach(x => sh.getRange(x.r, c('reservation_id') + 1).setValue(rid));
+
+    const end = addMin_(req.start, need * SLOT_MIN);
+    appendRow_('reservations', {
+      reservation_id: rid,
+      created_at: nowStr_(),
+      user_id: user.userId,
+      display_name: user.name,
+      menu_id: menu.menu_id,
+      staff_id: staff.staff_id,
+      date: req.date,
+      start: req.start,
+      end: end,
+      status: '予約済',
+    });
+    return {
+      ok: true,
+      reservation: { id: rid, date: req.date, start: req.start, end, menu: menu.name, staff: staff.name },
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** ミニアプリからトークに送れなかったときだけ、プッシュで予約確定を送る（1通消費） */
+function notifyReserved_(user, rid) {
+  const r = findRow_('reservations', 'reservation_id', rid);
+  if (!r || r.user_id !== user.userId) throw new Error('not_found');
+  push_(user.userId, [{ type: 'text', text: reservationText_(r, '✅ ご予約を承りました') }]);
+  return { ok: true };
+}
+
+/** 初回カウンセリングの回答を保存し、「初回」タグを付ける */
+function saveCounseling_(user, a) {
+  if (!a.consent) return { ok: false, error: 'consent_required' };
+  const existing = findRow_('customers', 'user_id', user.userId);
+  const row = {
+    user_id: user.userId,
+    display_name: user.name,
+    name: limit_(a.name, 50),
+    kana: limit_(a.kana, 50),
+    concerns: (a.concerns || []).slice(0, 10).map(s => limit_(s, 30)).join(','),
+    style: limit_(a.style, 500),
+    scalp_note: limit_(a.scalp_note, 500),
+    consent: '同意',
+    visit_count: existing ? existing.visit_count : '0',
+    tags: existing ? existing.tags : '初回',
+    created_at: existing ? existing.created_at : nowStr_(),
+  };
+  if (existing) updateRow_('customers', 'user_id', user.userId, row);
+  else appendRow_('customers', row);
+  return { ok: true };
+}
+
+/* ---------- Webhook ---------- */
+
+function handleEvent_(ev) {
+  if (ev.type === 'follow') {
+    reply_(ev.replyToken, [{ type: 'text', text: welcomeText_() }]);
+    return;
+  }
+  if (ev.type === 'message' && ev.message.type === 'text') {
+    // ミニアプリが liff.sendMessages で送る「予約番号：Rxxxx」に応答メッセージで返す（無料）
+    const m = ev.message.text.match(/予約番号[:：]\s*(R\d+)/);
+    if (m) {
+      const r = findRow_('reservations', 'reservation_id', m[1]);
+      if (r && r.user_id === ev.source.userId) {
+        reply_(ev.replyToken, [{ type: 'text', text: reservationText_(r, '✅ ご予約を承りました') }]);
+      }
+    }
+  }
+}
+
+/* ---------- 毎日の自動処理（時間主導型トリガーで1日1回） ---------- */
+
+function dailyJobs() {
+  const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  const tomorrow = shiftDate_(today, 1);
+  const reservations = readRows_('reservations');
+
+  reservations.forEach(r => {
+    // 1) 前日リマインド
+    if (r.status === '予約済' && r.date === tomorrow && !r.reminder_sent_at) {
+      push_(r.user_id, [{ type: 'text', text: reservationText_(r, '⏰ 明日のご予約のお知らせ') }]);
+      updateRow_('reservations', 'reservation_id', r.reservation_id, { reminder_sent_at: nowStr_() });
+    }
+    // 来店済みにしたのに来店日が空なら、予約日を来店日として記録し、回数とタグを更新
+    if (r.status === '来店済' && !r.visited_at) {
+      updateRow_('reservations', 'reservation_id', r.reservation_id, { visited_at: r.date });
+      r.visited_at = r.date;
+      updateCustomerAfterVisit_(r);
+    }
+    if (r.status !== '来店済' || !r.visited_at) return;
+    // 2) 来店3日後のお礼
+    if (!r.thanks_sent_at && shiftDate_(r.visited_at, 3) <= today) {
+      push_(r.user_id, [{ type: 'text', text: thanksText_(r) }]);
+      updateRow_('reservations', 'reservation_id', r.reservation_id, { thanks_sent_at: nowStr_() });
+    }
+    // 3) 来店30日後の次回予約の案内（すでに次の予約があれば送らない）
+    if (!r.followup_sent_at && shiftDate_(r.visited_at, 30) <= today) {
+      const hasNext = reservations.some(x => x.user_id === r.user_id && x.status === '予約済' && x.date >= today);
+      if (!hasNext) push_(r.user_id, [{ type: 'text', text: followupText_() }]);
+      updateRow_('reservations', 'reservation_id', r.reservation_id, { followup_sent_at: hasNext ? '送信不要（次回予約あり）' : nowStr_() });
+    }
+  });
+}
+
+function updateCustomerAfterVisit_(r) {
+  const c = findRow_('customers', 'user_id', r.user_id);
+  const menu = findRow_('menus', 'menu_id', r.menu_id);
+  const count = (c ? Number(c.visit_count || 0) : 0) + 1;
+  const tags = new Set((c && c.tags ? c.tags.split(',') : []).filter(String));
+  tags.delete('初回');
+  tags.add(count >= 2 ? 'リピーター' : '初回来店済');
+  if (menu) tags.add(menu.name);
+  const patch = { visit_count: String(count), tags: Array.from(tags).join(',') };
+  if (c) updateRow_('customers', 'user_id', r.user_id, patch);
+  else appendRow_('customers', Object.assign({ user_id: r.user_id, display_name: r.display_name, created_at: nowStr_() }, patch));
+}
+
+/* ---------- メッセージ文面 ---------- */
+
+function reservationText_(r, title) {
+  const menu = findRow_('menus', 'menu_id', r.menu_id);
+  const staff = findRow_('staff', 'staff_id', r.staff_id);
+  return [
+    title,
+    '',
+    `日時：${jpDate_(r.date)} ${r.start}〜${r.end}`,
+    `メニュー：${menu ? menu.name : ''}`,
+    `担当：${staff ? staff.name : ''}`,
+    `予約番号：${r.reservation_id}`,
+    '',
+    '変更・キャンセルは、このトークでお知らせください。',
+    '',
+    `${SHOP}`,
+    '鎌倉駅から徒歩10分（海沿いの通り）',
+  ].join('\n');
+}
+
+function thanksText_(r) {
+  return [
+    '先日はご来店ありがとうございました🌊',
+    '',
+    '仕上がりはいかがでしょうか。',
+    'ご自宅でのケアで気になることがあれば、',
+    'このトークでお気軽にご相談ください。',
+    '',
+    SHOP,
+  ].join('\n');
+}
+
+function followupText_() {
+  const url = prop_('MINIAPP_URL');
+  return [
+    '前回のご来店から1か月が経ちました。',
+    '髪の状態を保つために、そろそろ次回のご予約はいかがでしょうか。',
+    '',
+    'ご予約はこちらから',
+    url,
+    '',
+    SHOP,
+  ].join('\n');
+}
+
+function welcomeText_() {
+  return [
+    '🎁 友だち追加の方限定 🎁',
+    '初回ご来店時に、頭皮・髪質診断と',
+    'ヘッドスパ（10分）をプレゼントします。',
+    '',
+    'はじめまして、Hair Ciel（ヘアシエル）です。',
+    '友だち追加ありがとうございます。',
+    '',
+    'ご予約は、画面下のメニューの',
+    '「ご予約」からどうぞ✨',
+  ].join('\n');
+}
+
+/* ---------- Messaging API ---------- */
+
+function reply_(replyToken, messages) {
+  callLine_('https://api.line.me/v2/bot/message/reply', { replyToken, messages });
+}
+
+function push_(to, messages) {
+  callLine_('https://api.line.me/v2/bot/message/push', { to, messages });
+}
+
+function callLine_(url, payload) {
+  const res = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: 'Bearer ' + prop_('CHANNEL_ACCESS_TOKEN') },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) console.error(url, res.getResponseCode(), res.getContentText());
+}
+
+/* ---------- シート操作 ---------- */
+
+function sheet_(name) {
+  return SpreadsheetApp.getActive().getSheetByName(name);
+}
+
+function readRows_(name) {
+  const values = sheet_(name).getDataRange().getValues();
+  const h = values.shift().map(String);
+  return values.filter(v => v.some(x => x !== '')).map(v => {
+    const o = {};
+    h.forEach((k, i) => (o[k] = str_(v[i])));
+    return o;
+  });
+}
+
+function findRow_(name, key, value) {
+  return readRows_(name).find(o => o[key] === value) || null;
+}
+
+/** 先頭が = + - @ の文字列は数式として扱われないように ' を付ける（数式インジェクション対策） */
+function safe_(v) {
+  const s = String(v === undefined || v === null ? '' : v);
+  return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+}
+
+function appendRow_(name, obj) {
+  const sh = sheet_(name);
+  const h = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
+  const row = h.map(k => safe_(obj[k]));
+  const r = sh.getLastRow() + 1;
+  sh.getRange(r, 1, 1, h.length).setNumberFormat('@').setValues([row]);
+}
+
+function updateRow_(name, key, value, patch) {
+  const sh = sheet_(name);
+  const values = sh.getDataRange().getValues();
+  const h = values[0].map(String);
+  const k = h.indexOf(key);
+  for (let r = 1; r < values.length; r++) {
+    if (str_(values[r][k]) === value) {
+      Object.keys(patch).forEach(col => {
+        const c = h.indexOf(col);
+        if (c >= 0) sh.getRange(r + 1, c + 1).setNumberFormat('@').setValue(safe_(patch[col]));
+      });
+      return;
+    }
+  }
+}
+
+/* ---------- 初期設定（最初に1回だけ手動で実行） ---------- */
+
+function setup() {
+  ['menus', 'staff', 'slots', 'reservations', 'customers'].forEach(n => {
+    const sh = sheet_(n);
+    sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).setNumberFormat('@');
+  });
+  // reservations の status 列に選択肢を設定
+  const sh = sheet_('reservations');
+  const col = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].indexOf('status') + 1;
+  const rule = SpreadsheetApp.newDataValidation().requireValueInList(['予約済', '来店済', 'キャンセル'], true).build();
+  sh.getRange(2, col, sh.getMaxRows() - 1, 1).setDataValidation(rule);
+  // Webhookの宛先確認に使うボットのユーザーIDを保存する
+  const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/info', {
+    headers: { Authorization: 'Bearer ' + prop_('CHANNEL_ACCESS_TOKEN') },
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() === 200) {
+    PropertiesService.getScriptProperties().setProperty('BOT_USER_ID', JSON.parse(res.getContentText()).userId);
+  } else {
+    console.error('bot info', res.getResponseCode(), res.getContentText());
+  }
+  // 毎日18時台に dailyJobs を実行するトリガー（重複しないように作り直す）
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'dailyJobs').forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('dailyJobs').timeBased().everyDays(1).atHour(18).inTimezone(TZ).create();
+}
+
+/* ---------- 小さな関数 ---------- */
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+function prop_(k) {
+  const v = PropertiesService.getScriptProperties().getProperty(k);
+  if (!v) throw new Error('missing_property:' + k);
+  return v;
+}
+function str_(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, TZ, 'yyyy-MM-dd');
+  return v === null || v === undefined ? '' : String(v);
+}
+function limit_(s, n) {
+  return String(s || '').slice(0, n);
+}
+function nowStr_() {
+  return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm');
+}
+function toMin_(hhmm) {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+function diffMin_(a, b) {
+  return toMin_(b) - toMin_(a);
+}
+function addMin_(hhmm, add) {
+  const t = toMin_(hhmm) + add;
+  return ('0' + Math.floor(t / 60)).slice(-2) + ':' + ('0' + (t % 60)).slice(-2);
+}
+function shiftDate_(ymd, days) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return Utilities.formatDate(dt, 'UTC', 'yyyy-MM-dd');
+}
+function jpDate_(ymd) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const w = '日月火水木金土'.charAt(new Date(Date.UTC(y, m - 1, d)).getUTCDay());
+  return `${m}月${d}日（${w}）`;
+}
