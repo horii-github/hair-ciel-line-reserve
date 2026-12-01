@@ -65,6 +65,8 @@ function validate_(req) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(req.date || '') || !/^\d{2}:\d{2}$/.test(req.start || '')) bad();
   }
   if (req.action === 'notify' && !/^R\d{13}$/.test(req.reservationId || '')) bad();
+  if (req.reason !== undefined && (typeof req.reason !== 'string' || req.reason.length > 80)) bad();
+  if (req.notify !== undefined && typeof req.notify !== 'boolean') bad();
   if (req.action === 'counseling') {
     const a = req.answers;
     if (!a || typeof a !== 'object' || (a.concerns && !Array.isArray(a.concerns))) bad();
@@ -74,22 +76,29 @@ function validate_(req) {
 /* ---------- ミニアプリAPI ---------- */
 
 function handleApi_(req) {
+  const t0 = Date.now();
   const user = verifyIdToken_(req.idToken); // { userId, name }
+  const t1 = Date.now();
   validate_(req);
   switch (req.action) {
-    case 'init':
+    case 'init': {
+      const master = cached_('master', 300, () => ({ menus: readRows_('menus'), staff: readRows_('staff') }));
+      const t2 = Date.now();
+      const isFirst = !findRow_('customers', 'user_id', user.userId);
+      const t3 = Date.now();
+      const freeSlots = cached_('free_slots', 300, freeSlots_); // 空き枠も一緒に返し、日時画面に進むときの通信をなくす
+      const t4 = Date.now();
       return {
-        ok: true,
-        menus: readRows_('menus'),
-        staff: readRows_('staff'),
-        isFirst: !findRow_('customers', 'user_id', user.userId),
+        ok: true, menus: master.menus, staff: master.staff, isFirst, freeSlots,
+        _ms: { token: t1 - t0, master: t2 - t1, customer: t3 - t2, slots: t4 - t3 }, // 処理時間の内訳（計測用）
       };
+    }
     case 'slots':
       return { ok: true, days: availableStarts_(req.menuId, req.staffId) };
     case 'reserve':
       return reserve_(user, req);
     case 'notify':
-      return notifyReserved_(user, req.reservationId);
+      return notifyReserved_(user, req.reservationId, req.reason);
     case 'counseling':
       return saveCounseling_(user, req.answers || {});
     default:
@@ -97,11 +106,24 @@ function handleApi_(req) {
   }
 }
 
-/** ミニアプリのIDトークンをLINEの検証エンドポイントで確認し、ユーザーIDを取り出す */
+/**
+ * ミニアプリのIDトークンをLINEの検証エンドポイントで確認し、ユーザーIDを取り出す。
+ * 高速化のため、
+ *   - トークン内の aud（発行先チャネルID）を見て、該当するチャネルIDから先に検証する
+ *   - 検証済みのトークンは、有効期限の範囲内で最長10分だけキャッシュに記憶する
+ *     （キーはトークンのSHA-256ハッシュ。トークンそのものは保存しない）
+ */
 function verifyIdToken_(idToken) {
-  if (!idToken) throw new Error('no_id_token');
+  if (!idToken || typeof idToken !== 'string' || idToken.length > 4000) throw new Error('no_id_token');
+  const cache = CacheService.getScriptCache();
+  const key = 'tok_' + sha256Hex_(idToken);
+  const hit = cache.get(key);
+  if (hit) return JSON.parse(hit);
+
   const ids = prop_('MINIAPP_CHANNEL_IDS').split(',').map(s => s.trim()).filter(String);
-  for (const clientId of ids) {
+  const aud = audOf_(idToken);
+  const order = ids.indexOf(aud) >= 0 ? [aud] : ids; // aud が登録済みのチャネルでなければ従来どおり全部試す
+  for (const clientId of order) {
     const res = UrlFetchApp.fetch('https://api.line.me/oauth2/v2.1/verify', {
       method: 'post',
       payload: { id_token: idToken, client_id: clientId },
@@ -109,10 +131,58 @@ function verifyIdToken_(idToken) {
     });
     if (res.getResponseCode() === 200) {
       const p = JSON.parse(res.getContentText());
-      return { userId: p.sub, name: p.name || '' };
+      const user = { userId: p.sub, name: p.name || '' };
+      const ttl = Math.min(600, Math.floor(Number(p.exp) - Date.now() / 1000) - 30);
+      if (ttl > 0) cache.put(key, JSON.stringify(user), ttl);
+      return user;
     }
   }
   throw new Error('invalid_id_token');
+}
+
+/** IDトークン（JWT）の aud を取り出す（署名の検証はLINE側で行うので、ここでは並び順を決めるだけに使う） */
+function audOf_(jwt) {
+  try {
+    const part = jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = Utilities.newBlob(Utilities.base64Decode(part + '==='.slice((part.length + 3) % 4))).getDataAsString();
+    return String(JSON.parse(json).aud || '');
+  } catch (e) {
+    return '';
+  }
+}
+
+function sha256Hex_(s) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)
+    .map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('');
+}
+
+/**
+ * 読み込みに時間がかかるデータを、スクリプトのキャッシュに短時間だけ記憶する。
+ *   master（メニュー・担当者）：5分。シートを編集してから最大5分で反映される
+ *   free_slots（空き枠）：5分。予約が入ったときはすぐに消す。シートを手で編集したときは最大5分で反映される。予約の確定時はシートを直接確認するので、
+ *   記憶した空き枠が古くてもダブルブッキングにはならない
+ */
+function cached_(key, ttl, fn) {
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get(key);
+  if (hit) return JSON.parse(hit);
+  const v = fn();
+  const s = JSON.stringify(v);
+  if (s.length < 90000) cache.put(key, s, ttl); // キャッシュ1件の上限（100KB）を超えるときは記憶しない
+  return v;
+}
+
+/** 空き枠（未来の、予約が入っていない30分枠）を担当者・日付ごとにまとめて返す */
+function freeSlots_() {
+  const now = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm');
+  const out = {};
+  readRows_('slots').forEach(s => {
+    if (s.reservation_id || `${s.date} ${s.start}` <= now) return;
+    const byDate = out[s.staff_id] = out[s.staff_id] || {};
+    (byDate[s.date] = byDate[s.date] || []).push(s.start);
+  });
+  Object.keys(out).forEach(st => Object.keys(out[st]).forEach(d => out[st][d].sort()));
+  return out;
 }
 
 /** 指定メニュー・担当者で予約できる開始時刻を日付ごとに返す */
@@ -178,6 +248,7 @@ function reserve_(user, req) {
 
     const rid = 'R' + Utilities.formatDate(new Date(), TZ, 'yyMMddHHmmss') + Math.floor(Math.random() * 10);
     run.forEach(x => sh.getRange(x.r, c('reservation_id') + 1).setValue(rid));
+    CacheService.getScriptCache().remove('free_slots'); // 記憶していた空き枠を消す
 
     const end = addMin_(req.start, need * SLOT_MIN);
     appendRow_('reservations', {
@@ -192,17 +263,28 @@ function reserve_(user, req) {
       end: end,
       status: '予約済',
     });
-    return {
-      ok: true,
-      reservation: { id: rid, date: req.date, start: req.start, end, menu: menu.name, staff: staff.name },
-    };
+    lock.releaseLock(); // 書き込みが終わったらすぐにロックを外し、通知の送信中に他の予約を待たせない
+    const reservation = { id: rid, date: req.date, start: req.start, end, menu: menu.name, staff: staff.name };
+    // ミニアプリからトークに送れない環境では、同じ呼び出しの中でプッシュ通知を送る（通信を1回減らす）
+    let notified = false;
+    if (req.notify === true) {
+      try {
+        push_(user.userId, [{ type: 'text', text: reservationText_({ reservation_id: rid, date: req.date, start: req.start, end, menu_id: menu.menu_id, staff_id: staff.staff_id, menu_name: menu.name, staff_name: staff.name }, '✅ ご予約を承りました') }]);
+        notified = true;
+      } catch (err) {
+        console.error('push failed', err); // 通知に失敗しても予約自体は成立しているので、エラーにはしない
+      }
+      console.log('reserve notify', JSON.stringify({ rid, reason: limit_(req.reason, 80), notified }));
+    }
+    return { ok: true, reservation, notified };
   } finally {
     lock.releaseLock();
   }
 }
 
 /** ミニアプリからトークに送れなかったときだけ、プッシュで予約確定を送る（1通消費） */
-function notifyReserved_(user, rid) {
+function notifyReserved_(user, rid, reason) {
+  console.log('notify fallback', JSON.stringify({ rid, reason: limit_(reason, 80) }));
   const r = findRow_('reservations', 'reservation_id', rid);
   if (!r || r.user_id !== user.userId) throw new Error('not_found');
   push_(user.userId, [{ type: 'text', text: reservationText_(r, '✅ ご予約を承りました') }]);
@@ -300,8 +382,9 @@ function updateCustomerAfterVisit_(r) {
 /* ---------- メッセージ文面 ---------- */
 
 function reservationText_(r, title) {
-  const menu = findRow_('menus', 'menu_id', r.menu_id);
-  const staff = findRow_('staff', 'staff_id', r.staff_id);
+  // 名前が渡されていればシートを読み直さない（予約直後の通知を速くするため）
+  const menu = r.menu_name ? { name: r.menu_name } : findRow_('menus', 'menu_id', r.menu_id);
+  const staff = r.staff_name ? { name: r.staff_name } : findRow_('staff', 'staff_id', r.staff_id);
   return [
     title,
     '',
@@ -379,8 +462,10 @@ function callLine_(url, payload) {
 
 /* ---------- シート操作 ---------- */
 
+let ss_ = null; // 1回の実行の中ではスプレッドシートを開き直さない
 function sheet_(name) {
-  return SpreadsheetApp.getActive().getSheetByName(name);
+  if (!ss_) ss_ = SpreadsheetApp.getActive();
+  return ss_.getSheetByName(name);
 }
 
 function readRows_(name) {
