@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self' https://*.line-scdn.net; style-src 'self'; img-src 'self' data: https://profile.line-scdn.net; connect-src https://script.google.com https://script.googleusercontent.com https://*.line.me https://*.line-scdn.net https://*.line-apps.com; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>ご予約｜Hair Ciel（ヘアシエル）</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <p class="shop">Hair Ciel <span>kamakura hair salon</span></p>
+  </header>
+
+  <main id="main">
+    <!-- 読み上げ用のお知らせ（状態の変化を伝える） -->
+    <p id="live" class="visually-hidden" role="status" aria-live="polite"></p>
+
+    <ol class="progress" aria-label="予約の手順">
+      <li data-step="menu">メニュー</li>
+      <li data-step="staff">担当者</li>
+      <li data-step="time">日時</li>
+      <li data-step="confirm">確認</li>
+    </ol>
+
+    <section id="step-loading" class="step">
+      <h1 tabindex="-1">読み込み中です</h1>
+      <p>少々お待ちください。</p>
+    </section>
+
+    <section id="step-menu" class="step" hidden>
+      <h1 tabindex="-1">メニューを選んでください</h1>
+      <form id="form-menu" novalidate>
+        <fieldset>
+          <legend>メニュー</legend>
+          <div id="menu-list" class="choices"></div>
+        </fieldset>
+        <p id="menu-error" class="error" hidden>メニューを1つ選んでください。</p>
+        <div class="actions"><button type="submit" class="primary">次へ</button></div>
+      </form>
+    </section>
+
+    <section id="step-staff" class="step" hidden>
+      <h1 tabindex="-1">担当者を選んでください</h1>
+      <form id="form-staff" novalidate>
+        <fieldset>
+          <legend>担当者</legend>
+          <div id="staff-list" class="choices"></div>
+        </fieldset>
+        <p id="staff-error" class="error" hidden>担当者を1人選んでください。</p>
+        <div class="actions">
+          <button type="button" class="secondary" data-back="menu">戻る</button>
+          <button type="submit" class="primary">次へ</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="step-time" class="step" hidden>
+      <h1 tabindex="-1">日時を選んでください</h1>
+      <form id="form-time" novalidate>
+        <div class="field">
+          <label for="date-select">日付</label>
+          <select id="date-select"></select>
+        </div>
+        <fieldset>
+          <legend>開始時刻</legend>
+          <div id="time-list" class="choices times"></div>
+        </fieldset>
+        <p id="time-empty" hidden>この担当者・メニューで予約できる日時がありません。担当者を変えてお試しください。</p>
+        <p id="time-error" class="error" hidden>開始時刻を選んでください。</p>
+        <div class="actions">
+          <button type="button" class="secondary" data-back="staff">戻る</button>
+          <button type="submit" class="primary">次へ</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="step-confirm" class="step" hidden>
+      <h1 tabindex="-1">内容をご確認ください</h1>
+      <dl class="summary" id="summary"></dl>
+      <p class="note">変更・キャンセルは、LINEのトークでお知らせください。</p>
+      <p id="confirm-error" class="error" hidden></p>
+      <div class="actions">
+        <button type="button" class="secondary" data-back="time">戻る</button>
+        <button type="button" class="primary" id="reserve-btn">この内容で予約する</button>
+      </div>
+    </section>
+
+    <section id="step-counseling" class="step" hidden>
+      <h1 tabindex="-1">初回カウンセリング</h1>
+      <p>ご予約ありがとうございます。初めての方は、ご来店前に髪のお悩みをお聞かせください（3分ほど）。</p>
+      <form id="form-counseling" novalidate>
+        <div class="field">
+          <label for="c-name">お名前 <span class="req">必須</span></label>
+          <input id="c-name" name="name" type="text" autocomplete="name" maxlength="50" required aria-describedby="c-name-error">
+          <p id="c-name-error" class="error" hidden>お名前を入力してください。</p>
+        </div>
+        <div class="field">
+          <label for="c-kana">フリガナ <span class="req">必須</span></label>
+          <input id="c-kana" name="kana" type="text" maxlength="50" required aria-describedby="c-kana-hint c-kana-error">
+          <p id="c-kana-hint" class="hint">例：ヤマダ ハナコ</p>
+          <p id="c-kana-error" class="error" hidden>フリガナをカタカナで入力してください。</p>
+        </div>
+        <fieldset>
+          <legend>髪のお悩み（いくつでも）</legend>
+          <div class="choices">
+            <label class="choice"><input type="checkbox" name="concerns" value="くせ・うねり"><span>くせ・うねり</span></label>
+            <label class="choice"><input type="checkbox" name="concerns" value="広がり"><span>広がり</span></label>
+            <label class="choice"><input type="checkbox" name="concerns" value="パサつき・ダメージ"><span>パサつき・ダメージ</span></label>
+            <label class="choice"><input type="checkbox" name="concerns" value="頭皮のかゆみ・乾燥"><span>頭皮のかゆみ・乾燥</span></label>
+            <label class="choice"><input type="checkbox" name="concerns" value="白髪"><span>白髪</span></label>
+          </div>
+        </fieldset>
+        <div class="field">
+          <label for="c-style">ご希望のスタイル（任意）</label>
+          <textarea id="c-style" name="style" rows="3" maxlength="500"></textarea>
+        </div>
+        <div class="field">
+          <label for="c-scalp">頭皮・アレルギーについて伝えておきたいこと（任意）</label>
+          <textarea id="c-scalp" name="scalp_note" rows="3" maxlength="500"></textarea>
+        </div>
+        <div class="field">
+          <label class="choice consent"><input id="c-consent" type="checkbox" name="consent" aria-describedby="c-consent-error"><span>入力した内容を、施術のご提案とご連絡のためにHair Cielが利用することに同意します <span class="req">必須</span></span></label>
+          <p id="c-consent-error" class="error" hidden>同意にチェックを入れてください。</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="secondary" id="skip-counseling">あとで回答する</button>
+          <button type="submit" class="primary">送信する</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="step-done" class="step" hidden>
+      <h1 tabindex="-1">ご予約が完了しました</h1>
+      <dl class="summary" id="done-summary"></dl>
+      <p>予約内容はLINEのトークにもお送りしました。前日にリマインドをお送りします。</p>
+      <div class="actions"><button type="button" class="primary" id="close-btn">トークに戻る</button></div>
+    </section>
+
+    <section id="step-error" class="step" hidden>
+      <h1 tabindex="-1">エラーが発生しました</h1>
+      <p id="fatal-message"></p>
+      <div class="actions"><button type="button" class="primary" id="retry-btn">もう一度読み込む</button></div>
+    </section>
+  </main>
+
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js" charset="utf-8"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
