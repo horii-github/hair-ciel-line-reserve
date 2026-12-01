@@ -337,14 +337,44 @@
 
   /* ---------- 起動 ---------- */
 
+  /** IDトークンの有効期限が切れている（または1分以内に切れる）か */
+  function tokenExpired() {
+    try {
+      const d = liff.getDecodedIDToken();
+      return !d || !d.exp || d.exp * 1000 < Date.now() + 60 * 1000;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * ログインし直してIDトークンを取り直す。LINEアプリの外でだけ行い、無限に繰り返さないよう1回に限る。
+   * 行った場合は true を返す（ページが移動するので、呼び出し元は処理を止める）。
+   */
+  function relogin() {
+    try {
+      if (liff.isInClient() || sessionStorage.getItem('hc_relogin')) return false;
+      sessionStorage.setItem('hc_relogin', '1');
+      liff.logout();
+      liff.login({ redirectUri: `${location.origin}${location.pathname}?env=${env || 'prod'}` }); // ログイン時に付いたパラメータは外す
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   async function start() {
     try {
       await liff.init({ liffId: LIFF_ID });
       if (!liff.isLoggedIn()) { liff.login(); return; }
+      // 外部ブラウザでは保存済みのIDトークン（有効期限 約1時間）が切れていることがあるので、取り直す
+      if (tokenExpired() && relogin()) return;
       const r = await api('init');
+      if (!r.ok && r.error === 'invalid_id_token' && relogin()) return;
       if (!r.ok) throw new Error(r.error);
       state.menus = r.menus;
       state.staff = r.staff;
+      try { sessionStorage.removeItem('hc_relogin'); } catch (e) { /* 使えない環境では何もしない */ }
       state.isFirst = r.isFirst;
       state.freeSlots = r.freeSlots || {};
       renderMenus();
