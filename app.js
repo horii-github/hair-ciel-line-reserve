@@ -15,6 +15,7 @@
     invalid_id_token: 'LINEのログイン情報を確認できませんでした。画面を閉じて、もう一度開いてください。',
     no_id_token: 'LINEのログイン情報を確認できませんでした。画面を閉じて、もう一度開いてください。',
     network: '通信できませんでした。電波の良い場所でもう一度お試しください。',
+    unexpected: '予約を送信できませんでした。お手数ですが、画面を閉じてもう一度お試しください。',
   };
   const errorText = (code) => ERROR_TEXT[code] || 'エラーが発生しました。時間をおいてもう一度お試しください。';
 
@@ -226,13 +227,27 @@
 
   /** トークにお客様のメッセージとして送れる環境か。送れない理由は記録用に返す */
   function sendCapability() {
-    if (!liff.isInClient()) return { ok: false, reason: 'not_in_client' };
-    if (liff.isApiAvailable && !liff.isApiAvailable('sendMessages')) return { ok: false, reason: 'api_unavailable' };
-    return { ok: true, reason: '' };
+    // LINEミニアプリの中では確認用の関数そのものがエラーになることがあるため、必ず try で囲む
+    try {
+      if (!liff.isInClient()) return { ok: false, reason: 'not_in_client' };
+      if (liff.isApiAvailable && !liff.isApiAvailable('sendMessages')) return { ok: false, reason: 'api_unavailable' };
+      return { ok: true, reason: '' };
+    } catch (e) {
+      return { ok: false, reason: `check_error:${(e && (e.code || e.message)) || 'unknown'}`.slice(0, 80) };
+    }
   }
 
-  $('#reserve-btn').addEventListener('click', async (e) => {
+  $('#reserve-btn').addEventListener('click', (e) => {
     const btn = e.currentTarget; // await のあとは e.currentTarget が null になるので先に控えておく
+    // 想定外のエラーでも画面が止まったままにならないよう、必ずメッセージを出す
+    reserve(btn).catch(() => {
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+      setError('#confirm-error', errorText('unexpected'));
+    });
+  });
+
+  async function reserve(btn) {
     const cap = sendCapability();
     // 送れない環境なら、予約の保存と同じ呼び出しでプッシュ通知も頼む（通信を1回減らす）
     const r = await withBusy(btn, () => api('reserve', {
@@ -254,7 +269,7 @@
     state.reservation = r.reservation;
     if (cap.ok) await sendConfirmation(r.reservation);
     if (state.isFirst) show('counseling'); else finish();
-  });
+  }
 
   /**
    * 予約確定の通知：トークにお客様のメッセージとして送る（ボットは無料の応答メッセージで詳細を返す）。
@@ -262,7 +277,11 @@
    */
   async function sendConfirmation(rv) {
     try {
-      await liff.sendMessages([{ type: 'text', text: `予約番号：${rv.id}\nこの内容で予約しました。` }]);
+      // 送信が返ってこない場合に備えて、5秒で打ち切ってプッシュ通知に切り替える
+      await Promise.race([
+        liff.sendMessages([{ type: 'text', text: `予約番号：${rv.id}\nこの内容で予約しました。` }]),
+        new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error('timeout'), { code: 'TIMEOUT' })), 5000)),
+      ]);
       return;
     } catch (e) {
       const reason = `send_error:${(e && (e.code || e.message)) || 'unknown'}`.slice(0, 80);
