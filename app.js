@@ -5,7 +5,7 @@
   const env = new URLSearchParams(location.search).get('env');
   const LIFF_ID = CFG.liffIds[env] || CFG.liffIds.prod;
 
-  const state = { menus: [], staff: [], freeSlots: {}, isFirst: false, menu: null, staffMember: null, days: [], date: '', start: '', reservation: null };
+  const state = { menus: [], staff: [], freeSlots: {}, isFirst: true, publicReady: null, liffReady: null, menu: null, staffMember: null, days: [], date: '', start: '', reservation: null };
   const $ = (sel) => document.querySelector(sel);
 
   const ERROR_TEXT = {
@@ -125,6 +125,7 @@
     return Object.keys(byDate).sort().map((date) => {
       const free = new Set(byDate[date].map(toMin));
       const starts = byDate[date].filter((t) => {
+        if (`${date} ${t}` <= nowJst()) return false; // 端末に保存していた古い情報から、過ぎた時間を除く
         const s0 = toMin(t);
         for (let k = 1; k < need; k++) if (!free.has(s0 + k * SLOT)) return false;
         return true;
@@ -133,11 +134,52 @@
     }).filter((d) => d.starts.length > 0);
   }
 
+  /** 日本時間の現在時刻を「YYYY-MM-DD HH:MM」で返す */
+  function nowJst() {
+    const d = new Date(Date.now() + 9 * 3600 * 1000);
+    return d.toISOString().slice(0, 16).replace('T', ' ');
+  }
+
   /** 空き枠を最新にする（予約の直前に枠が埋まったときに使う） */
   async function refreshSlots() {
-    const r = await api('init');
-    if (r.ok) state.freeSlots = r.freeSlots || {};
+    const r = await fetchPublic();
+    if (r.ok) { applyPublic(r); writeCache(r); }
     return r.ok;
+  }
+
+  /* ---------- 公開情報（メニュー・担当者・空き枠）：ログイン不要 ---------- */
+
+  const CACHE_KEY = 'hc_public_v1';
+
+  /** ログイン前に取得してよい情報だけを GET で受け取る（個人情報は含まれない） */
+  async function fetchPublic() {
+    try {
+      const res = await fetch(`${CFG.apiUrl}?action=public`, { referrerPolicy: 'no-referrer' });
+      return await res.json();
+    } catch (e) {
+      return { ok: false, error: 'network' };
+    }
+  }
+
+  function applyPublic(d) {
+    state.menus = d.menus || [];
+    state.staff = d.staff || [];
+    state.freeSlots = d.freeSlots || {};
+  }
+
+  /** 前回の公開情報を端末に保存しておき、次回はすぐに表示する（保存できない環境では何もしない） */
+  function readCache() {
+    try {
+      const v = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+      return v && Array.isArray(v.menus) && v.menus.length ? v : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  function writeCache(d) {
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ menus: d.menus, staff: d.staff, freeSlots: d.freeSlots, savedAt: Date.now() }));
+    } catch (e) { /* 保存できなくても動作には影響しない */ }
   }
 
   /* ---------- 各ステップ ---------- */
@@ -190,13 +232,15 @@
     show('staff');
   });
 
-  $('#form-staff').addEventListener('submit', (e) => {
+  $('#form-staff').addEventListener('submit', async (e) => {
     e.preventDefault();
     const id = selected(e.target, 'staff');
     if (!id) { setError('#staff-error', '担当者を1人選んでください。'); return; }
     setError('#staff-error');
     state.staffMember = state.staff.find((s) => s.staff_id === id);
-    // 空き枠は画面を開いたときに受け取っているので、ここでは通信しない
+    // 空き枠は画面を開いたときに取りに行っている。まだ届いていなければ待つ（通常はすでに届いている）
+    const btn = e.target.querySelector('button[type="submit"]');
+    if (state.publicReady) await withBusy(btn, () => state.publicReady, '空き状況を確認しています…');
     state.days = computeDays(id, state.menu.duration_min);
     renderTimes();
     show('time');
@@ -248,12 +292,23 @@
   });
 
   async function reserve(btn) {
+    // ログイン処理が終わっていなければ待つ（ログインし直しで画面が移動する場合は中断）
+    if (!(await state.liffReady)) return;
     const cap = sendCapability();
+    $('#confirm-wait').hidden = false;
+    try {
+      await reserveInner(btn, cap);
+    } finally {
+      $('#confirm-wait').hidden = true;
+    }
+  }
+
+  async function reserveInner(btn, cap) {
     // 送れない環境なら、予約の保存と同じ呼び出しでプッシュ通知も頼む（通信を1回減らす）
     const r = await withBusy(btn, () => api('reserve', {
       menuId: state.menu.menu_id, staffId: state.staffMember.staff_id, date: state.date, start: state.start,
       notify: !cap.ok, reason: cap.reason,
-    }), '予約しています…');
+    }), '予約を確定しています…');
     if (!r.ok) {
       if (r.error === 'slot_taken') {
         // 枠が埋まっていたら空き枠を取り直して日時の画面に戻す
@@ -264,6 +319,7 @@
         setError('#time-error', errorText('slot_taken'));
         return;
       }
+      if (r.error === 'invalid_id_token' && relogin()) return;
       setError('#confirm-error', errorText(r.error)); $('#confirm-error').focus?.(); return;
     }
     state.reservation = r.reservation;
@@ -363,25 +419,54 @@
     }
   }
 
-  async function start() {
+  function fatal(code) {
+    $('#fatal-message').textContent = errorText(code);
+    show('error');
+  }
+
+  /** LIFFの初期化とログイン確認。表示とは並行して進める。使える状態になれば true を返す */
+  async function initLiff() {
     try {
       await liff.init({ liffId: LIFF_ID });
-      if (!liff.isLoggedIn()) { liff.login(); return; }
+      if (!liff.isLoggedIn()) { liff.login(); return false; }
       // 外部ブラウザでは保存済みのIDトークン（有効期限 約1時間）が切れていることがあるので、取り直す
-      if (tokenExpired() && relogin()) return;
-      const r = await api('init');
-      if (!r.ok && r.error === 'invalid_id_token' && relogin()) return;
-      if (!r.ok) throw new Error(r.error);
-      state.menus = r.menus;
-      state.staff = r.staff;
-      try { sessionStorage.removeItem('hc_relogin'); } catch (e) { /* 使えない環境では何もしない */ }
-      state.isFirst = r.isFirst;
-      state.freeSlots = r.freeSlots || {};
-      renderMenus();
-      show('menu');
+      if (tokenExpired() && relogin()) return false;
+      return true;
     } catch (e) {
-      $('#fatal-message').textContent = errorText(e && e.message);
-      show('error');
+      fatal(e && e.message);
+      return false;
+    }
+  }
+
+  async function start() {
+    // 公開情報の取得とLINEのログイン処理を同時に始める（順番に待たない）
+    const publicP = fetchPublic();
+    state.liffReady = initLiff();
+    // 前回の内容が端末にあれば、すぐにメニューを表示する
+    const cached = readCache();
+    let shown = false;
+    if (cached) { applyPublic(cached); renderMenus(); show('menu'); shown = true; }
+
+    state.publicReady = publicP.then((pub) => {
+      if (!pub.ok) return false;
+      writeCache(pub);
+      const untouched = !$('#step-menu').hidden && !selected($('#form-menu'), 'menu');
+      applyPublic(pub);
+      if (!shown || untouched) renderMenus(); // まだ何も選んでいなければ最新の内容で描き直す
+      return true;
+    });
+    const fresh = await state.publicReady;
+    if (!fresh && !shown) { fatal('network'); return; }
+    if (!shown) { show('menu'); shown = true; }
+
+    if (!(await state.liffReady)) return;
+    // 初めてのお客様かどうかは、表示とは別に裏で確認する（予約完了後のカウンセリング表示に使う）
+    const me = await api('me');
+    if (me.ok) {
+      state.isFirst = me.isFirst;
+      try { sessionStorage.removeItem('hc_relogin'); } catch (e) { /* 使えない環境では何もしない */ }
+    } else if (me.error === 'invalid_id_token') {
+      relogin();
     }
   }
 

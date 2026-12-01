@@ -86,3 +86,19 @@ button:disabled { opacity: .6; cursor: progress; }
 }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; } }
+
+/* 通信中のボタン：回転する印で「動いている」ことを示す（動きを減らす設定では回転させない） */
+button[aria-busy="true"]::before {
+  content: "";
+  display: inline-block;
+  width: 1em; height: 1em;
+  margin-right: .5em;
+  vertical-align: -.15em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: hc-spin .8s linear infinite;
+}
+@keyframes hc-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { button[aria-busy="true"]::before { animation: none; border-right-color: currentColor; opacity: .5; } }
+.wait-note { margin-top: .75rem; }
